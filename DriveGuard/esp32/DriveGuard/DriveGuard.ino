@@ -11,12 +11,15 @@ constexpr bool PASSIVE_BUZZER = false;
 constexpr uint16_t WARNING_HZ = 1200;
 constexpr uint16_t DANGER_HZ = 3000;
 constexpr uint8_t BUZZER_CHANNEL = 0;
+constexpr unsigned long FACE_TIMEOUT_MS = 10000UL;
+constexpr unsigned long LINK_TIMEOUT_MS = 1500UL;
+
 bool pwmReady = false;
 const uint8_t pins[]={YELLOW,GREEN,RED,BUZZER};
 const uint8_t ALERT_IN1=33, ALERT_IN2=32, MOTOR_IN1=26, MOTOR_IN2=25;
 const uint8_t bridgePins[]={ALERT_IN1,ALERT_IN2,MOTOR_IN1,MOTOR_IN2};
 const char* AP_NAME="DriveGuard-ESP32";
-const char* AP_PASSWORD="DG-7m49K2qN";
+const char* AP_PASSWORD="123456789";
 WiFiServer server(4210);
 WiFiClient client;
 bool wifiReady=false;
@@ -147,30 +150,128 @@ void loop(){
     for(int n=0;n<128 && client.available();n++)
       consume(wifiInput,Link::WIFI,client.read());
   }
-  unsigned long now=millis();
-  String state=(!received||now-lastRx>1500)?"UNAVAILABLE":mode;
+   const unsigned long now = millis();
+
+  // Check communication status
+  const bool connected =
+      received && (now - lastRx <= LINK_TIMEOUT_MS);
+
+  // Separate connection loss from face unavailability
+  String state = connected ? mode : "WAITING";
+
+  // Track continuous state duration
   static String previousState;
-  static unsigned long stateStarted=0;
-  if(state!=previousState){
-    previousState=state;
-    stateStarted=now;
+  static unsigned long stateStarted = 0;
+
+  if (state != previousState) {
+    previousState = state;
+    stateStarted = now;
   }
-  const unsigned long elapsed=now-stateStarted;
-  const bool danger=state=="CRITICAL"||state=="TEST";
-  const bool fault=state=="UNAVAILABLE";
-  const bool warning=state=="WARNING";
-  const bool faultBlink=fault && elapsed%400<200;
-  const bool warningBeep=warning && elapsed%2000<100;
-  const bool dangerBeep=danger && elapsed%500<300;
-  const bool faultBeep=fault && elapsed%5000<120;
-  const bool yellow=faultBlink || (state=="CALIBRATING" && elapsed%1200<150);
-  drive(YELLOW,yellow);
-  drive(GREEN,state=="NORMAL");
-  drive(RED,danger);
-  if(dangerBeep) sound(DANGER_HZ,128);
-  else if(warningBeep || faultBeep) sound(WARNING_HZ,38);
-  else sound(0,0);
-  driveBridge(ALERT_IN1,ALERT_IN2,danger || faultBlink);
-  driveBridge(MOTOR_IN1,MOTOR_IN2,danger && elapsed%1000<600);
+
+  const unsigned long elapsed = now - stateStarted;
+
+  // ========================================
+  // WAITING FOR CONNECTION
+  // ========================================
+
+  if (!connected) {
+
+    drive(YELLOW, true);
+    drive(GREEN, false);
+    drive(RED, false);
+
+    // Short beep every 5 seconds
+    if (elapsed % 5000 < 100)
+      sound(WARNING_HZ, 38);
+    else
+      sound(0, 0);
+
+    // Disable external alert LED and motor
+    driveBridge(ALERT_IN1, ALERT_IN2, false);
+    driveBridge(MOTOR_IN1, MOTOR_IN2, false);
+
+    delay(5);
+    return;
+  }
+
+  // ========================================
+  // FACE UNAVAILABLE TIMEOUT
+  // ========================================
+
+  const bool faceUnavailable =
+      state == "UNAVAILABLE";
+
+  const bool faceTimeout =
+      faceUnavailable && elapsed >= FACE_TIMEOUT_MS;
+
+  const bool danger =
+      state == "CRITICAL" ||
+      state == "TEST" ||
+      faceTimeout;
+
+  const bool fault =
+      faceUnavailable && !faceTimeout;
+
+  const bool warning =
+      state == "WARNING";
+
+  const unsigned long alertElapsed =
+      faceTimeout ? elapsed - FACE_TIMEOUT_MS : elapsed;
+
+  // ========================================
+  // ALERT PATTERNS
+  // ========================================
+
+  const bool faultBlink =
+      fault && elapsed % 400 < 200;
+
+  const bool warningBeep =
+      warning && elapsed % 2000 < 100;
+
+  const bool dangerBeep =
+      danger && alertElapsed % 500 < 300;
+
+  const bool faultBeep =
+      fault && elapsed % 5000 < 120;
+
+  const bool yellow =
+      faultBlink ||
+      (state == "CALIBRATING" && elapsed % 1200 < 150);
+
+  // ========================================
+  // STATUS LEDs
+  // ========================================
+
+  drive(YELLOW, yellow);
+  drive(GREEN, state == "NORMAL");
+  drive(RED, danger);
+
+  // ========================================
+  // BUZZER
+  // ========================================
+
+  if (dangerBeep)
+    sound(DANGER_HZ, 128);
+  else if (warningBeep || faultBeep)
+    sound(WARNING_HZ, 38);
+  else
+    sound(0, 0);
+
+  // ========================================
+  // L293D OUTPUTS
+  // ========================================
+
+  driveBridge(
+      ALERT_IN1,
+      ALERT_IN2,
+      danger || faultBlink
+  );
+
+  driveBridge(
+      MOTOR_IN1,
+      MOTOR_IN2,
+      danger && alertElapsed % 1000 < 600
+  );
+
   delay(5);
 }
